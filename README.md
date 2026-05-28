@@ -2,6 +2,8 @@
 
 `local-mail-cli` is a standalone Python CLI for reading, managing, and sending email over IMAP and SMTP. It is designed for local command-line use and AI-assisted mail workflows that prefer structured JSON output.
 
+This repository also includes an optional Codex skill at `skills/local-mail-cli/SKILL.md`. The skill documents safe agent behavior for using the CLI as a local mail backend, including source-mode commands, hidden password prompts, draft-first sending, and JSON output handling.
+
 It talks directly to mail servers and does not require a separate web application.
 
 ## Features
@@ -13,6 +15,7 @@ It talks directly to mail servers and does not require a separate web applicatio
 - Compose, reply to, forward, and send draft messages.
 - Mark mail read/unread, flag/unflag, archive, move, or delete to trash.
 - Emit JSON for automation and AI agents.
+- Include a Codex skill for agent-assisted local mail workflows.
 
 ## Requirements
 
@@ -188,7 +191,7 @@ local-mail-cli attachment download --last-message 1 --index 1 --out-dir download
 local-mail-cli attachment download --last-message 1 --all --json
 ```
 
-## AI Use
+## AI And Codex Skill
 
 Use `--json` for AI-driven workflows.
 
@@ -198,7 +201,15 @@ Print the built-in AI workflow guide:
 local-mail-cli ai guide
 ```
 
-The `skills/local-mail-cli/SKILL.md` file contains a Codex-facing operating guide for using this CLI as a local mail backend.
+The repository includes `skills/local-mail-cli/SKILL.md`, a Codex-facing operating guide for using this CLI as a local mail backend.
+
+The skill is optional. The CLI works without Codex, and the skill works from the repository without installing the package by preferring:
+
+```powershell
+python -m local_mail
+```
+
+The skill tells agents to avoid asking users to paste mailbox passwords into chat, use hidden local prompts for setup, prefer JSON output, and create drafts before sending mail.
 
 ## Testing
 
