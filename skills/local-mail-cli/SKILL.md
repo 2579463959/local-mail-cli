@@ -117,6 +117,7 @@ Never send directly from an initial user request. First create a draft:
 python -m local_mail mail compose --to user@example.com --subject "Subject" --body-file body.md --format md --json
 python -m local_mail mail reply --last-result 1 --body-file reply.md --format md --json
 python -m local_mail mail forward --last-result 1 --to user@example.com --body-file forward.md --format md --json
+python -m local_mail mail forward --last-result 1 --to user@example.com --body-file forward.md --format md --include-original-attachments --json
 ```
 
 Show the recipient, subject, body summary, and attachments to the user. Only after explicit approval, send with:

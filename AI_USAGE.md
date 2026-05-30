@@ -38,6 +38,12 @@ Create a draft first:
 local-mail-cli mail reply --last-result 1 --body-file reply.md --format md --json
 ```
 
+Forward with original attachments only when the user asks for them:
+
+```powershell
+local-mail-cli mail forward --last-result 1 --to user@example.com --body-file forward.md --format md --include-original-attachments --json
+```
+
 Show the draft details to the user. Only after explicit user approval:
 
 ```powershell

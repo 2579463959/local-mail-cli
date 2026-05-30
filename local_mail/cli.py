@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import mimetypes
+import uuid
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid, parseaddr
+from html import escape
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,6 +26,9 @@ from .utils.smtp_backend import SmtpBackend
 
 ImapFactory = Callable[[dict[str, Any]], Any]
 SmtpFactory = Callable[[dict[str, Any]], Any]
+ATTACHMENT_MIME_OVERRIDES = {
+    ".csv": "text/csv",
+}
 
 _imap_factory: ImapFactory = lambda account: ImapBackend(account)
 _smtp_factory: SmtpFactory = lambda account: SmtpBackend(account)
@@ -87,6 +94,9 @@ def _build_email(account: dict[str, Any], draft: dict[str, Any]) -> EmailMessage
         message["In-Reply-To"] = draft["in_reply_to"]
     if draft.get("references"):
         message["References"] = draft["references"]
+    message["Date"] = formatdate(localtime=True)
+    domain = _message_id_domain(account)
+    message["Message-ID"] = make_msgid(domain=domain) if domain else make_msgid()
 
     body = draft.get("body", "")
     body_format = draft.get("format", "text")
@@ -101,14 +111,39 @@ def _build_email(account: dict[str, Any], draft: dict[str, Any]) -> EmailMessage
 
     for attachment_path in draft.get("attachments", []):
         path = Path(attachment_path)
-        message.add_attachment(path.read_bytes(), maintype="application", subtype="octet-stream", filename=path.name)
+        mime_type = ATTACHMENT_MIME_OVERRIDES.get(path.suffix.lower())
+        if not mime_type:
+            mime_type, _encoding = mimetypes.guess_type(path.name)
+        if not mime_type or "/" not in mime_type:
+            mime_type = "application/octet-stream"
+        maintype, subtype = mime_type.split("/", 1)
+        message.add_attachment(path.read_bytes(), maintype=maintype, subtype=subtype, filename=path.name)
     return message
+
+
+def _message_id_domain(account: dict[str, Any]) -> str | None:
+    candidate = parseaddr(account.get("email") or account["smtp"]["username"])[1]
+    if "@" not in candidate:
+        return None
+    domain = candidate.rsplit("@", 1)[1].strip()
+    return domain or None
 
 
 def _plain_from_html(html: str) -> str:
     from .utils.markdown_body import html_to_markdown
 
     return html_to_markdown(html)
+
+
+def _html_from_text(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    paragraphs = []
+    for paragraph in text.split("\n\n"):
+        escaped = escape(paragraph).replace("\n", "<br>\n")
+        paragraphs.append(f"<p>{escaped}</p>")
+    return "\n".join(paragraphs)
 
 
 @click.group(invoke_without_command=True)
@@ -218,6 +253,8 @@ def account_remove(account_name: str, json_output: bool) -> None:
     try:
         store = ConfigStore()
         config = store.load()
+        if account_name not in config.get("accounts", {}):
+            raise CliError("account_missing", f"Account not found: {account_name}")
         config.get("accounts", {}).pop(account_name, None)
         if config.get("default_account") == account_name:
             config["default_account"] = next(iter(config.get("accounts", {})), None)
@@ -262,9 +299,18 @@ def folder_list(account_name: str | None, json_output: bool) -> None:
 @click.option("--json", "json_output", is_flag=True)
 def folder_detect(account_name: str | None, json_output: bool) -> None:
     try:
-        name, account_data, _config = _load_account(account_name)
+        store = ConfigStore()
+        config = store.load()
+        name, account_data = get_account(config, account_name)
         detected = _imap_factory(account_data).detect_folders()
-        emit_payload({"account": name, "folders": detected}, json_output)
+        configured = account_data.setdefault("folders", {})
+        configured.update(detected)
+        unsupported_roles = []
+        if "archive" not in detected and configured.get("archive") == "Archive":
+            configured.pop("archive", None)
+            unsupported_roles.append("archive")
+        store.save(config)
+        emit_payload({"account": name, "folders": detected, "unsupported_roles": unsupported_roles}, json_output)
     except CliError as exc:
         _json_error(exc, json_output)
 
@@ -313,16 +359,19 @@ def mail_search(account_name, folder_name, unread, since, from_addr, subject, li
             limit=limit,
         )
         result = LastResultStore().save(name, items)
-        payload = {
-            "account": name,
-            "items": result["items"],
-            "next_actions": [
+        next_actions = []
+        if result["items"]:
+            next_actions = [
                 {"description": "Show message 1", "command": "local-mail-cli mail show --last-result 1 --json"},
                 {
                     "description": "List attachments for message 1",
                     "command": "local-mail-cli attachment list --last-message 1 --json",
                 },
-            ],
+            ]
+        payload = {
+            "account": name,
+            "items": result["items"],
+            "next_actions": next_actions,
         }
         emit_payload(payload, json_output, "\n".join(display_message(item) for item in result["items"]))
     except CliError as exc:
@@ -335,8 +384,27 @@ mail.add_command(mail_search, "list")
 def _message_from_last(index: int) -> tuple[dict[str, Any], dict[str, Any], bytes]:
     item = LastResultStore().get(index)
     _name, account_data, _config = _load_account(item["account"])
-    raw = _imap_factory(account_data).fetch_raw(item["folder"], int(item["uid"]))
+    try:
+        raw = _imap_factory(account_data).fetch_raw(item["folder"], int(item["uid"]))
+    except CliError as exc:
+        if exc.code == "message_not_found":
+            subject = item.get("subject") or "(no subject)"
+            raise CliError(
+                "stale_last_result",
+                (
+                    f"Cached last-result {index} is stale for account {item.get('account')}, "
+                    f"folder {item.get('folder')}, subject {subject}: {exc.message}"
+                ),
+                "Run mail search or mail list again, then retry with the refreshed result index.",
+            ) from exc
+        raise
     return item, account_data, raw
+
+
+def _message_with_attachment_count(item: dict[str, Any], attachments: list[dict[str, Any]]) -> dict[str, Any]:
+    message = dict(item)
+    message["attachments_count"] = len(attachments)
+    return message
 
 
 @mail.command("show")
@@ -351,7 +419,7 @@ def mail_show(last_result: int, body_format: str, full: bool, json_output: bool)
         body = {
             "md": parsed.body_markdown,
             "text": parsed.body_text,
-            "html": parsed.body_html,
+            "html": parsed.body_html or _html_from_text(parsed.body_text or parsed.body_markdown),
             "eml": raw.decode(errors="replace"),
         }[body_format]
         payload = {
@@ -438,13 +506,42 @@ def mail_send_draft(draft_id: str, yes: bool, json_output: bool) -> None:
         message = _build_email(account_data, draft)
         _smtp_factory(account_data).send_message(message)
         warning = None
+        sent_copy_saved = False
+        sent_copy_skipped = False
+        sent_copy_status = "disabled"
         try:
             if account_data.get("send", {}).get("save_to_sent", True):
-                _imap_factory(account_data).append_sent(folder_for(account_data, "sent"), message.as_bytes())
+                imap = _imap_factory(account_data)
+                sent_folder = folder_for(account_data, "sent")
+                if _provider_auto_saves_sent(account_data):
+                    sent_copy_skipped = True
+                    sent_copy_status = "provider_auto_save"
+                elif _sent_copy_exists(imap, sent_folder, message):
+                    sent_copy_skipped = True
+                    sent_copy_status = "provider_detected"
+                else:
+                    try:
+                        imap.append_sent(sent_folder, message.as_bytes())
+                        sent_copy_saved = True
+                        sent_copy_status = "appended"
+                    except CliError as exc:
+                        if _sent_copy_exists(imap, sent_folder, message):
+                            sent_copy_skipped = True
+                            sent_copy_status = "provider_detected"
+                        else:
+                            sent_copy_status = "append_failed"
+                            raise exc
         except CliError as exc:
             warning = exc.to_dict()
         drafts.mark_sent(draft_id)
-        payload = {"ok": True, "draft_id": draft_id, "sent": True, "saved_to_sent": warning is None}
+        payload = {
+            "ok": True,
+            "draft_id": draft_id,
+            "sent": True,
+            "saved_to_sent": sent_copy_saved or sent_copy_skipped,
+            "sent_copy_skipped": sent_copy_skipped,
+            "sent_copy_status": sent_copy_status,
+        }
         if warning:
             payload["warning"] = warning
         emit_payload(payload, json_output, f"Sent draft: {draft_id}")
@@ -452,50 +549,36 @@ def mail_send_draft(draft_id: str, yes: bool, json_output: bool) -> None:
         _json_error(exc, json_output)
 
 
-@cli.group()
-def draft() -> None:
-    """Review local drafts."""
+def _sent_copy_exists(imap: Any, sent_folder: str, message: EmailMessage) -> bool:
+    message_id = message.get("Message-ID", "")
+    if not message_id or not hasattr(imap, "message_id_exists"):
+        return False
+    return bool(imap.message_id_exists(sent_folder, message_id))
 
 
-def _draft_summary(draft_data: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "draft_id": draft_data.get("draft_id"),
-        "status": draft_data.get("status"),
-        "account": draft_data.get("account"),
-        "to": draft_data.get("to", []),
-        "cc": draft_data.get("cc", []),
-        "bcc": draft_data.get("bcc", []),
-        "subject": draft_data.get("subject", ""),
-        "format": draft_data.get("format", "text"),
-        "attachments_count": len(draft_data.get("attachments", [])),
-        "created_at": draft_data.get("created_at"),
-        "sent_at": draft_data.get("sent_at"),
-    }
+def _provider_auto_saves_sent(account: dict[str, Any]) -> bool:
+    send_settings = account.get("send", {})
+    if "provider_auto_saves_sent" in send_settings:
+        return bool(send_settings["provider_auto_saves_sent"])
+    values = [
+        str(account.get("provider", "")),
+        str(account.get("email", "")),
+        str(account.get("imap", {}).get("host", "")),
+        str(account.get("smtp", {}).get("host", "")),
+        str(account.get("imap", {}).get("username", "")),
+    ]
+    return any("zoho." in value.lower() or value.lower() == "zoho" for value in values)
 
 
-@draft.command("list")
-@click.option("--json", "json_output", is_flag=True)
-def draft_list(json_output: bool) -> None:
-    try:
-        drafts = [_draft_summary(item) for item in DraftStore().list_drafts()]
-        emit_payload({"drafts": drafts}, json_output, "\n".join(f"{item['draft_id']} {item['subject']}" for item in drafts))
-    except CliError as exc:
-        _json_error(exc, json_output)
-
-
-@draft.command("show")
-@click.option("--draft", "draft_id", required=True)
-@click.option("--json", "json_output", is_flag=True)
-def draft_show(draft_id: str, json_output: bool) -> None:
-    try:
-        draft_data = DraftStore().load(draft_id)
-        human = f"To: {', '.join(draft_data.get('to', []))}\nSubject: {draft_data.get('subject', '')}\n\n{draft_data.get('body', '')}"
-        emit_payload({"draft": draft_data}, json_output, human)
-    except CliError as exc:
-        _json_error(exc, json_output)
-
-
-def _reply_forward_draft(last_result: int, body: str | None, body_file: str | None, body_format: str, attachments: tuple[str, ...], forward_to: tuple[str, ...] | None = None) -> str:
+def _reply_forward_draft(
+    last_result: int,
+    body: str | None,
+    body_file: str | None,
+    body_format: str,
+    attachments: tuple[str, ...],
+    forward_to: tuple[str, ...] | None = None,
+    include_original_attachments: bool = False,
+) -> str:
     item, account_data, raw = _message_from_last(last_result)
     parsed = parse_message(raw)
     _name, _account, config = _load_account(item["account"])
@@ -503,11 +586,14 @@ def _reply_forward_draft(last_result: int, body: str | None, body_file: str | No
     if forward_to is not None:
         to_addrs = list(forward_to)
         subject = f"Fwd: {parsed.subject}"
+        checked.extend(_forwarded_attachment_paths(raw, parsed.attachments) if include_original_attachments else [])
+        body_content = _forward_body(_read_body(body, body_file), parsed)
         extra: dict[str, Any] = {}
     else:
         to_addrs = [parsed.from_]
         subject = parsed.subject if parsed.subject.lower().startswith("re:") else f"Re: {parsed.subject}"
         refs = " ".join(value for value in [parsed.references, parsed.message_id] if value).strip()
+        body_content = _read_body(body, body_file)
         extra = {"in_reply_to": parsed.message_id, "references": refs}
     return DraftStore().create(
         {
@@ -516,12 +602,38 @@ def _reply_forward_draft(last_result: int, body: str | None, body_file: str | No
             "cc": [],
             "bcc": [],
             "subject": subject,
-            "body": _read_body(body, body_file),
+            "body": body_content,
             "format": body_format,
             "attachments": checked,
             **extra,
         }
     )
+
+
+def _forward_body(intro: str, parsed) -> str:
+    original = parsed.body_markdown or parsed.body_text or parsed.body_html
+    forwarded = [
+        "---------- Forwarded message ---------",
+        f"From: {parsed.from_}",
+        f"Date: {parsed.date}",
+        f"Subject: {parsed.subject}",
+        f"To: {', '.join(parsed.to)}",
+        "",
+        original,
+    ]
+    parts = [intro.strip(), "\n".join(forwarded).strip()]
+    return "\n\n".join(part for part in parts if part)
+
+
+def _forwarded_attachment_paths(raw: bytes, attachments: list[dict[str, Any]]) -> list[str]:
+    if not attachments:
+        return []
+    directory = ConfigStore().home / "forwarded-attachments" / uuid.uuid4().hex
+    paths = []
+    for attachment in attachments:
+        metadata, data = extract_attachment(raw, int(attachment["index"]))
+        paths.append(write_attachment(directory, metadata["filename"], data)["path"])
+    return paths
 
 
 @mail.command("reply")
@@ -546,10 +658,19 @@ def mail_reply(last_result, body, body_file, body_format, attachments, json_outp
 @click.option("--body-file")
 @click.option("--format", "body_format", type=click.Choice(["text", "md", "html"]), default="text")
 @click.option("--attach", "attachments", multiple=True)
+@click.option("--include-original-attachments", is_flag=True)
 @click.option("--json", "json_output", is_flag=True)
-def mail_forward(last_result, to_addrs, body, body_file, body_format, attachments, json_output) -> None:
+def mail_forward(last_result, to_addrs, body, body_file, body_format, attachments, include_original_attachments, json_output) -> None:
     try:
-        draft_id = _reply_forward_draft(last_result, body, body_file, body_format, attachments, forward_to=to_addrs)
+        draft_id = _reply_forward_draft(
+            last_result,
+            body,
+            body_file,
+            body_format,
+            attachments,
+            forward_to=to_addrs,
+            include_original_attachments=include_original_attachments,
+        )
         emit_payload({"ok": True, "draft_id": draft_id}, json_output, f"Forward draft created: {draft_id}")
     except CliError as exc:
         _json_error(exc, json_output)
@@ -559,14 +680,19 @@ def _operate_last(index: int, operation: str, target_folder: str | None = None, 
     item = LastResultStore().get(index)
     _name, account_data, _config = _load_account(item["account"])
     backend = _imap_factory(account_data)
+    store_updates: dict[str, Any] = {}
     if operation == "mark-read":
         backend.set_seen(item["folder"], int(item["uid"]), True)
+        store_updates["unread"] = False
     elif operation == "mark-unread":
         backend.set_seen(item["folder"], int(item["uid"]), False)
+        store_updates["unread"] = True
     elif operation == "flag":
         backend.set_flagged(item["folder"], int(item["uid"]), True)
+        store_updates["flagged"] = True
     elif operation == "unflag":
         backend.set_flagged(item["folder"], int(item["uid"]), False)
+        store_updates["flagged"] = False
     elif operation == "move":
         backend.move(item["folder"], int(item["uid"]), target_folder)
     elif operation == "archive":
@@ -575,7 +701,15 @@ def _operate_last(index: int, operation: str, target_folder: str | None = None, 
         if not yes:
             raise CliError("delete_requires_yes", "Deleting to Trash requires --yes.")
         backend.move(item["folder"], int(item["uid"]), folder_for(account_data, "trash"))
-    emit_payload({"ok": True, "operation": operation, "index": index}, json_output, f"{operation}: {item.get('subject')}")
+    elif operation == "delete-permanent":
+        if not yes:
+            raise CliError("delete_requires_yes", "Permanent delete requires --yes.")
+        backend.delete_permanent(item["folder"], int(item["uid"]))
+    if store_updates:
+        LastResultStore().update_item(index, store_updates)
+    payload = {"ok": True, "operation": operation, "index": index}
+    payload.update(store_updates)
+    emit_payload(payload, json_output, f"{operation}: {item.get('subject')}")
 
 
 def _operation_command(name: str):
@@ -612,8 +746,9 @@ def mail_move(last_result: int, target_folder: str, json_output: bool) -> None:
 def mail_delete(last_result: int, permanent: bool, yes: bool, json_output: bool) -> None:
     try:
         if permanent:
-            raise CliError("unsupported", "Permanent delete is not implemented in version 1.")
-        _operate_last(last_result, "delete", yes=yes, json_output=json_output)
+            _operate_last(last_result, "delete-permanent", yes=yes, json_output=json_output)
+        else:
+            _operate_last(last_result, "delete", yes=yes, json_output=json_output)
     except CliError as exc:
         _json_error(exc, json_output)
 
@@ -630,7 +765,7 @@ def attachment_list(last_message: int, json_output: bool) -> None:
     try:
         item, _account_data, raw = _message_from_last(last_message)
         parsed = parse_message(raw)
-        emit_payload({"message": item, "attachments": parsed.attachments}, json_output)
+        emit_payload({"message": _message_with_attachment_count(item, parsed.attachments), "attachments": parsed.attachments}, json_output)
     except CliError as exc:
         _json_error(exc, json_output)
 
@@ -655,7 +790,7 @@ def attachment_download(last_message: int, attachment_index: int | None, downloa
             info = write_attachment(directory, metadata["filename"], data)
             info.update({"index": idx, "content_type": metadata["content_type"]})
             downloaded.append(info)
-        emit_payload({"message": item, "downloaded": downloaded}, json_output, "\n".join(d["path"] for d in downloaded))
+        emit_payload({"message": _message_with_attachment_count(item, parsed.attachments), "downloaded": downloaded}, json_output, "\n".join(d["path"] for d in downloaded))
     except CliError as exc:
         _json_error(exc, json_output)
 
@@ -666,19 +801,28 @@ def ai() -> None:
 
 
 @ai.command("guide")
-def ai_guide() -> None:
-    click.echo(
-        """Common workflows:
+@click.option("--json", "json_output", is_flag=True)
+def ai_guide(json_output: bool) -> None:
+    commands = [
+        "local-mail-cli mail search --unread --since today --json",
+        "local-mail-cli mail show --last-result 1 --json",
+        "local-mail-cli attachment list --last-message 1 --json",
+        "local-mail-cli attachment download --last-message 1 --index 1 --json",
+        "local-mail-cli mail reply --last-result 1 --body-file reply.md --format md --json",
+        "local-mail-cli mail forward --last-result 1 --to a@example.com --body-file forward.md --include-original-attachments --json",
+        "local-mail-cli mail send-draft --draft <id> --yes --json",
+    ]
+    human = """Common workflows:
 1. Check unread mail: local-mail-cli mail search --unread --since today --json
 2. Show a message: local-mail-cli mail show --last-result 1 --json
 3. List attachments: local-mail-cli attachment list --last-message 1 --json
 4. Download an attachment: local-mail-cli attachment download --last-message 1 --index 1 --json
    Downloads default to ./mail-attachments in the current project directory.
 5. Draft a reply: local-mail-cli mail reply --last-result 1 --body-file reply.md --format md --json
-6. Review a draft: local-mail-cli draft show --draft <id> --json
+6. Draft a forward with original attachments when needed: local-mail-cli mail forward --last-result 1 --to a@example.com --body-file forward.md --include-original-attachments --json
 7. Send after user approval: local-mail-cli mail send-draft --draft <id> --yes --json
 """
-    )
+    emit_payload({"ok": True, "commands": commands}, json_output, human)
 
 
 def main() -> None:

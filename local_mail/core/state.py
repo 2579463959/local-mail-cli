@@ -42,3 +42,14 @@ class LastResultStore:
                 result["account"] = data["account"]
                 return result
         raise CliError("message_not_found", f"No message at last-result index {index}.", "Run mail search again.")
+
+    def update_item(self, index: int, updates: dict[str, Any]) -> dict[str, Any]:
+        data = self.load()
+        for item in data.get("items", []):
+            if int(item.get("index", -1)) == index:
+                item.update(updates)
+                self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                result = dict(item)
+                result["account"] = data["account"]
+                return result
+        raise CliError("message_not_found", f"No message at last-result index {index}.", "Run mail search again.")

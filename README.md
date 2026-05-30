@@ -127,6 +127,12 @@ Reply with Markdown from a file:
 local-mail-cli mail reply --last-result 1 --body-file reply.md --format md --json
 ```
 
+Forward a message, optionally including the original attachments:
+
+```powershell
+local-mail-cli mail forward --last-result 1 --to a@example.com --body "FYI" --include-original-attachments --json
+```
+
 Delete a message to trash:
 
 ```powershell
@@ -166,7 +172,7 @@ local-mail-cli mail show --last-result 1 --format md --json
 local-mail-cli mail export --last-result 1 --out message.eml --json
 local-mail-cli mail compose --to a@example.com --subject "Subject" --body-file body.md --format md --json
 local-mail-cli mail reply --last-result 1 --body-file reply.md --format md --json
-local-mail-cli mail forward --last-result 1 --to a@example.com --body "FYI" --json
+local-mail-cli mail forward --last-result 1 --to a@example.com --body "FYI" --include-original-attachments --json
 local-mail-cli draft list --json
 local-mail-cli draft show --draft <id> --json
 local-mail-cli mail send-draft --draft <id> --yes --json
@@ -177,6 +183,7 @@ local-mail-cli mail unflag --last-result 1 --json
 local-mail-cli mail archive --last-result 1 --json
 local-mail-cli mail move --last-result 1 --folder Archive --json
 local-mail-cli mail delete --last-result 1 --yes --json
+local-mail-cli mail delete --last-result 1 --permanent --yes --json
 ```
 
 `mail search` stores a local last-result map. Commands such as `mail show`, `mail reply`, and `attachment download` use the user-visible `--last-result` index from that map.
@@ -199,6 +206,7 @@ Print the built-in AI workflow guide:
 
 ```powershell
 local-mail-cli ai guide
+local-mail-cli ai guide --json
 ```
 
 The repository includes `skills/local-mail-cli/SKILL.md`, a Codex-facing operating guide for using this CLI as a local mail backend.

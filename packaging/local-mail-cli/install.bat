@@ -1,0 +1,15 @@
+@echo off
+setlocal
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"
+set EXITCODE=%ERRORLEVEL%
+
+echo.
+if not "%EXITCODE%"=="0" (
+  echo Installation failed with exit code %EXITCODE%.
+  pause
+  exit /b %EXITCODE%
+)
+
+echo Installation completed.
+pause
